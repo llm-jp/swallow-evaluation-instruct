@@ -300,6 +300,27 @@ lighteval endpoint litellm \
 評価した結果のスコアは標準出力に表示されるほかに，評価設定および結果が `--output-dir` で指定したディレクトリ配下にモデル名とともにJSON形式で保存されます（例：`./lighteval/outputs/results/openai/o3-2025-04-16/results_{タイムスタンプ}.json`）．
 またlighteval実行時引数 `--save-details` を付けた場合は，各設問に対するプロンプトやモデルの応答文などの詳細がParquet形式で保存されます（[Tips](./TIPS.md)参照）．
 
+With `--save-details`, the LiteLLM and direct vLLM backends also save a `finish_reason`
+column in the details Parquet files. It follows the same order and shape as `predictions`:
+`[sample]` for single-turn tasks and `[turn][sample]` for multi-turn tasks. For example,
+`["stop", "length"]` records a normal stop followed by an output-length limit.
+Values are preserved from the backend; unavailable reasons, including synthesized empty
+responses after API failures, are `null`. Other backends that do not provide this metadata
+also use `null`; non-generative tasks use an empty list. Scoring is independent of this
+metadata. Earlier result files do not contain it, and missing reasons are not inferred
+from response text or length.
+
+The same files also contain `input_token_count` and `output_token_count`, aligned with
+`predictions` in the same way. Input counts describe the actual model input, including
+chat formatting and, for later turns, conversation history. Output counts cover the full
+generation, including reasoning and tokens omitted from the displayed/scored answer.
+Direct vLLM counts the engine's token IDs. Hosted vLLM requests `return_token_ids=true`
+and counts the returned IDs; other APIs use backend-reported usage when it can be
+attributed to an individual answer. Aggregate output usage for multiple choices is
+never divided across samples: unavailable individual counts and API failures are `null`,
+not zero. Token IDs returned by hosted vLLM are used for counting, not added to the
+saved token-ID columns. No local retokenization or extra generation requests are used.
+
 ## 詳細な設定
 
 本フレームワークの動作に影響する環境変数，評価に影響するlightevalの実行時引数や文生成条件，およびvLLMでモデルをホスティングする際の主な設定項目を説明します．

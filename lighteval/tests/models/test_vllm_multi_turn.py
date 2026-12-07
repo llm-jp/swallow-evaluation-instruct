@@ -7,11 +7,14 @@ pytest.importorskip("vllm")
 
 from lighteval.models.model_input import GenerationParameters  # noqa: E402
 from lighteval.models.vllm.vllm_model import VLLMModel  # noqa: E402
-from lighteval.tasks.requests import GreedyUntilMultiTurnRequest  # noqa: E402
+from lighteval.tasks.requests import GreedyUntilMultiTurnRequest, GreedyUntilRequest  # noqa: E402
 
 
 class FakeTokenizer:
     eos_token = "<eos>"
+
+    def encode(self, text, add_special_tokens=False):
+        return [ord(c) for c in text]
 
     def __call__(self, text, add_special_tokens=False, **kwargs):
         if isinstance(text, list):
@@ -36,7 +39,10 @@ def make_model(calls, temperature=None):
             answers = [f"{question}-ans{next(counter)}" for _ in range(num_samples)]
             calls.append({"prompt": prompt, "n": num_samples, "answers": answers,
                           "temperature": model._config.generation_parameters.temperature})
-            outputs.append(SimpleNamespace(outputs=[SimpleNamespace(text=a, token_ids=[0]) for a in answers]))
+            outputs.append(SimpleNamespace(outputs=[SimpleNamespace(
+                text=a, token_ids=[0] * (int(a.rsplit("ans", 1)[1]) + 1),
+                finish_reason="length" if int(a.rsplit("ans", 1)[1]) % 2 else "stop"
+            ) for a in answers]))
         return outputs
 
     model._generate = fake_generate
@@ -57,6 +63,15 @@ def test_calls_and_conversations(temperature, num_samples):
     (response,) = make_model(calls).greedy_until_multi_turn([make_request("writing", temperature, num_samples)])
     turn1, turn2 = response.result
     assert len(turn1) == num_samples and len(turn2) == num_samples
+    assert response.finish_reason == [
+        ["length" if int(answer.rsplit("ans", 1)[1]) % 2 else "stop" for answer in turn]
+        for turn in response.result
+    ]
+    inputs_by_answer = {answer: len(call["prompt"]) for call in calls for answer in call["answers"]}
+    assert response.input_token_count == [[inputs_by_answer[answer] for answer in turn] for turn in response.result]
+    assert response.output_token_count == [
+        [int(answer.rsplit("ans", 1)[1]) + 1 for answer in turn] for turn in response.result
+    ]
     assert all(c["temperature"] == temperature for c in calls)
     turn1_calls = [c for c in calls if "|" not in c["prompt"]]
     turn2_calls = [c for c in calls if "|" in c["prompt"]]
@@ -75,3 +90,27 @@ def test_calls_and_conversations(temperature, num_samples):
     context_of_answer = {c["answers"][0]: c["prompt"].split("|")[1] for c in turn2_calls}
     for j in range(num_samples):
         assert context_of_answer[turn2[j]] == turn1[j]
+
+
+def test_single_turn_keeps_finish_reasons_with_each_sample():
+    model = make_model([])
+    generate = model._generate
+
+    def fake_generate(**kwargs):
+        responses = generate(**kwargs)
+        for response, ids in zip(responses, kwargs["inputs"]):
+            response.prompt_token_ids = ids
+            for output in response.outputs:
+                output.logprobs = [{0: SimpleNamespace(logprob=0.0)}]
+        return responses
+
+    model._generate = fake_generate
+    request = GreedyUntilRequest(
+        task_name="task", sample_index=0, request_index=0, metric_categories=[],
+        context="question", stop_sequence=[], generation_size=100, num_samples=3,
+    )
+    response, = model.greedy_until([request])
+    assert response.finish_reason == ["stop", "length", "stop"]
+    assert response.result == ["question-ans0", "question-ans1", "question-ans2"]
+    assert response.input_token_count == [len("question")] * 3
+    assert response.output_token_count == [1, 2, 3]

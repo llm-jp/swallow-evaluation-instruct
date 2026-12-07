@@ -271,6 +271,8 @@ class VLLMModel(LightevalModel):
             turn_results: list[str] = []
             turn_inputs: list[list[list[int]]] = []  # 各ターンの入力 token ids（サンプルごと）
             turn_gen_ids: list[list[int]] = []  # 各ターンの生成 token ids
+            turn_finish_reasons: list[list[Optional[str]]] = []
+            turn_input_counts, turn_output_counts = [], []
 
             prev_generations = [""]  # 前ターンの回答（サンプルごと）
             for i, multi_turn_context in enumerate(request.context):
@@ -336,6 +338,7 @@ class VLLMModel(LightevalModel):
                 gen_texts = []
                 gen_reasoning_contents = []
                 gen_ids_list = []
+                gen_finish_reasons = []
                 for vllm_output in vllm_outputs:
                     gen_ids = vllm_output.token_ids
                     gen_text = vllm_output.text
@@ -362,15 +365,25 @@ class VLLMModel(LightevalModel):
                     gen_texts.append(gen_text)
                     gen_ids_list.append(gen_ids)
                     gen_reasoning_contents.append(reasoning_content)
+                    gen_finish_reasons.append(getattr(vllm_output, "finish_reason", None))
 
                 prev_generations = gen_texts
                 turn_results.append(gen_texts)
                 turn_inputs.append(inputs_list)  # 切り詰め後の入力（サンプルごと）
                 turn_gen_ids.append(gen_ids_list)
+                turn_finish_reasons.append(gen_finish_reasons)
+                input_counts = [len(ids) for ids in inputs_list]
+                if len(input_counts) == 1:
+                    input_counts *= len(vllm_outputs)
+                turn_input_counts.append(input_counts)
+                turn_output_counts.append([len(ids) for ids in gen_ids_list])
 
             results.append(
                 GenerativeMultiturnResponse(
                     result=turn_results,
+                    finish_reason=turn_finish_reasons,
+                    input_token_count=turn_input_counts,
+                    output_token_count=turn_output_counts,
                     reasoning_content=None if self._config.reasoning_parser is None else gen_reasoning_contents,
                     input_tokens=turn_inputs,
                     generated_tokens=turn_gen_ids,
@@ -490,6 +503,9 @@ class VLLMModel(LightevalModel):
 
                 cur_response = GenerativeResponse(
                     result=result,
+                    finish_reason=[getattr(output, "finish_reason", None) for output in vllm_output.outputs],
+                    input_token_count=[len(input_token_ids)] * len(result),
+                    output_token_count=[len(ids) for ids in output_token_ids],
                     reasoning_content=reasoning_content,
                     logits=logprobs,
                     generated_tokens=list(output_token_ids),

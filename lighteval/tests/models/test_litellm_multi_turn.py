@@ -23,8 +23,10 @@ def make_client(calls):
         answers = [f"{question}-ans{next(counter)}" for _ in range(num_samples)]
         calls.append({"prompt": prompt, "n": num_samples, "temperature": client.generation_parameters.temperature,
                       "answers": answers})
-        return ModelResponse(choices=[{"index": i, "finish_reason": "stop", "message": {"role": "assistant", "content": a}}
-                                      for i, a in enumerate(answers)])
+        return ModelResponse(choices=[{"index": i, "finish_reason": "length" if int(a.rsplit("ans", 1)[1]) % 2 else "stop",
+                                       "token_ids": [0] * (int(a.rsplit("ans", 1)[1]) + 1),
+                                       "message": {"role": "assistant", "content": a}}
+                                      for i, a in enumerate(answers)], usage={"prompt_tokens": len(str(prompt))})
 
     client._LiteLLMClient__call_api = fake_call_api
     return client
@@ -55,6 +57,15 @@ def test_calls_and_conversations(temperature, num_samples):
     (response,) = make_client(calls).greedy_until_multi_turn([make_request("writing", 1, temperature, num_samples)])
     turn1, turn2 = response.result
     assert len(turn1) == num_samples and len(turn2) == num_samples
+    assert response.finish_reason == [
+        ["length" if int(answer.rsplit("ans", 1)[1]) % 2 else "stop" for answer in turn]
+        for turn in response.result
+    ]
+    inputs_by_answer = {answer: len(str(call["prompt"])) for call in calls for answer in call["answers"]}
+    assert response.input_token_count == [[inputs_by_answer[answer] for answer in turn] for turn in response.result]
+    assert response.output_token_count == [
+        [int(answer.rsplit("ans", 1)[1]) + 1 for answer in turn] for turn in response.result
+    ]
     assert all(c["temperature"] == temperature for c in calls)
     turn1_calls = [c for c in calls if len(c["prompt"]) == 1]
     turn2_calls = [c for c in calls if len(c["prompt"]) == 3]
@@ -84,13 +95,18 @@ def test_turn_one_failure_fills_missing_samples_with_empty_string():
 
     def failing_turn_one(prompt, return_logits, max_new_tokens, num_samples, stop_sequence):
         if len(prompt) == 1:  # turn 1: the API failed after retries and returned an empty response (one choice)
-            return ModelResponse()
+            response = ModelResponse()
+            response.choices[0].finish_reason = None
+            return response
         return fake_call_api(prompt, return_logits, max_new_tokens, num_samples, stop_sequence)
 
     client._LiteLLMClient__call_api = failing_turn_one
     (response,) = client.greedy_until_multi_turn([make_request("writing", 1, 0.7, num_samples=3)])
     turn1, turn2 = response.result
     assert turn1 == ["", "", ""]
+    assert response.finish_reason[0] == [None, None, None]
+    assert response.input_token_count[0] == [None, None, None]
+    assert response.output_token_count[0] == [None, None, None]
     assert len(turn2) == 3 and all(t for t in turn2)
     # the turn-2 context of each sample holds the empty string, not "None"
     assert [c["prompt"][1]["content"] for c in calls] == ["", "", ""]
@@ -108,4 +124,5 @@ def test_none_content_becomes_empty_string():
     client._LiteLLMClient__call_api = none_content
     (response,) = client.greedy_until_multi_turn([make_request("writing", 1, 0.7, num_samples=3)])
     assert response.result == [["", "", ""], ["", "", ""]]
+    assert response.finish_reason == [["stop"] * 3, ["stop"] * 3]
     assert [c["prompt"][1]["content"] for c in calls if len(c["prompt"]) == 3] == ["", "", ""]
