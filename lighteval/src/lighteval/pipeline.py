@@ -437,6 +437,14 @@ class Pipeline:
                     }
                     if model_response_type == GenerativeResponse:
                         kwargs["logits"] = logits[idx]
+                    if model_response_type in (GenerativeResponse, GenerativeMultiturnResponse):
+                        # Older detail files have no generation metadata.
+                        for name in ("finish_reason", "input_token_count", "output_token_count"):
+                            if name in dataset.column_names:
+                                value = dataset[idx][name]
+                                if isinstance(value, str):
+                                    value = ast.literal_eval(value)
+                                kwargs[name] = value
 
                     response = model_response_type(**kwargs)
                     sample_id_to_responses[(SampleUid(task_name, f"{idx}_{0}"), metric_category)] = [response]

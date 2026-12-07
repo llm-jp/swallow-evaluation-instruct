@@ -62,6 +62,9 @@ class GenerativeResponse(ModelResponse):
     result: list[str] = field(default_factory=str)  # generated text continuation
     reasoning_content: Optional[list[str]] = None # (Optional) reasoning content of the generated text
     logits: Optional[list[float]] = None  # Generated text logits
+    finish_reason: Optional[list[Optional[str]]] = None  # One reason per sample; None means unavailable
+    input_token_count: Optional[list[Optional[int]]] = None  # Actual model input, including chat template
+    output_token_count: Optional[list[Optional[int]]] = None  # Full generation, including reasoning tokens
 
     def get_result_for_eval(self):
         return self.result
@@ -71,6 +74,9 @@ class GenerativeResponse(ModelResponse):
 class GenerativeMultiturnResponse(ModelResponse):
     result: list[str] = field(default_factory=list)
     reasoning_content: Optional[list[str]] = None # (Optional) reasoning content of the generated text
+    finish_reason: Optional[list[list[Optional[str]]]] = None  # [turn][sample], aligned with result
+    input_token_count: Optional[list[list[Optional[int]]]] = None  # [turn][sample]
+    output_token_count: Optional[list[list[Optional[int]]]] = None  # [turn][sample], including reasoning
 
     def get_result_for_eval(self):
         return self.result

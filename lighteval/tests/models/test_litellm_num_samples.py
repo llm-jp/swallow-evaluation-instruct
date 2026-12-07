@@ -18,9 +18,10 @@ def make_client(calls):
 
     def fake_call_api(prompt, return_logits, max_new_tokens, num_samples, stop_sequence):
         calls.append((prompt, num_samples))
-        return ModelResponse(choices=[{"index": i, "finish_reason": "stop",
+        return ModelResponse(choices=[{"index": i, "finish_reason": "length" if i % 2 else "stop",
+                                       "token_ids": list(range(i + 1)),
                                        "message": {"role": "assistant", "content": f"{prompt}-{i}"}}
-                                      for i in range(num_samples)])
+                                      for i in range(num_samples)], usage={"prompt_tokens": len(prompt)})
 
     client._LiteLLMClient__call_api = fake_call_api
     return client
@@ -43,6 +44,13 @@ def test_each_request_gets_its_own_num_samples():
     ]
     responses = client.greedy_until(requests)
     assert [len(r.result) for r in responses] == [32, 10, 1]
+    assert [r.finish_reason for r in responses] == [
+        ["length" if i % 2 else "stop" for i in range(n)] for n in [32, 10, 1]
+    ]
+    assert [r.input_token_count for r in responses] == [
+        [len(request.context)] * request.num_samples for request in requests
+    ]
+    assert [r.output_token_count for r in responses] == [list(range(1, n + 1)) for n in [32, 10, 1]]
     assert sorted(n for _, n in calls) == [1, 10, 32]
 
 

@@ -5,7 +5,7 @@ litellm = pytest.importorskip("litellm")
 from litellm.utils import ModelResponse  # noqa: E402
 
 from lighteval.models import litellm_model  # noqa: E402
-from lighteval.models.litellm_model import LiteLLMClient  # noqa: E402
+from lighteval.models.litellm_model import LiteLLMClient, _get_token_counts  # noqa: E402
 from lighteval.models.model_input import GenerationParameters  # noqa: E402
 
 
@@ -25,8 +25,10 @@ def run(monkeypatch, client, num_samples):
     def fake_completion(**kwargs):
         n = kwargs.get("n", 1)  # API の既定値は n=1
         sent.append((n, kwargs.get("seed")))
-        return ModelResponse(choices=[{"index": i, "finish_reason": "stop",
-                                       "message": {"role": "assistant", "content": "x"}} for i in range(n)])
+        return ModelResponse(choices=[{"index": i, "finish_reason": "length" if len(sent) % 2 else "stop",
+                                       "message": {"role": "assistant", "content": "x"}} for i in range(n)],
+                             usage={"prompt_tokens": 7, "completion_tokens": 3 * len(sent) * n,
+                                    "total_tokens": 7 + 3 * len(sent) * n})
 
     monkeypatch.setattr(litellm_model.litellm, "completion", fake_completion)
     response = client._LiteLLMClient__call_api([{"role": "user", "content": "q"}], False, None, num_samples, [])
@@ -46,6 +48,8 @@ def test_max_n_sends_a_different_seed_per_call(monkeypatch):
     sent, response = run(monkeypatch, make_client(seed=0, temperature=0.6, max_n=1), 4)
     assert sent == [(1, 0), (1, 1), (1, 2), (1, 3)]
     assert len(response.choices) == 4
+    assert [choice.finish_reason for choice in response.choices] == ["length", "stop", "length", "stop"]
+    assert _get_token_counts(response) == ([7] * 4, [3, 6, 9, 12])
 
 
 def test_without_max_n_one_call_with_n(monkeypatch):
@@ -56,3 +60,13 @@ def test_without_max_n_one_call_with_n(monkeypatch):
 def test_no_seed_is_left_unset(monkeypatch):
     sent, _ = run(monkeypatch, make_client(temperature=0.6, max_n=1), 2)
     assert sent == [(1, None), (1, None)]
+
+
+def test_api_failure_does_not_invent_a_stop_reason(monkeypatch):
+    def fail(**kwargs):
+        raise RuntimeError("API unavailable")
+
+    monkeypatch.setattr(litellm_model.litellm, "completion", fail)
+    response = make_client()._LiteLLMClient__call_api([{"role": "user", "content": "q"}], False, None, 1, [])
+    assert response.choices[0].finish_reason is None
+    assert _get_token_counts(response) == ([None], [None])

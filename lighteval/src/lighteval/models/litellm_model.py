@@ -71,6 +71,39 @@ if is_litellm_available():
     # litellm.cache = Cache(type="disk")  # キャッシュ機能を無効化
 
 
+def _empty_model_response() -> ModelResponse:
+    """Keep failed API calls distinct from a backend-reported normal stop."""
+    response = ModelResponse()
+    # LiteLLM's constructor replaces a missing/None finish_reason with "stop".
+    for choice in response.choices:
+        choice.finish_reason = None
+    response._lighteval_token_counts = ([None] * len(response.choices), [None] * len(response.choices))
+    return response
+
+
+def _get_token_counts(response: ModelResponse) -> tuple[list[Optional[int]], list[Optional[int]]]:
+    """Read backend counts without retokenizing text or dividing usage across samples."""
+    cached = getattr(response, "_lighteval_token_counts", None)
+    if cached is not None:
+        return cached
+    usage = getattr(response, "usage", None)
+    prompt_ids = getattr(response, "prompt_token_ids", None)
+    input_count = len(prompt_ids) if prompt_ids is not None else getattr(usage, "prompt_tokens", None)
+    output_counts = []
+    for choice in response.choices:
+        token_ids = getattr(choice, "token_ids", None)
+        if token_ids is None:
+            # LiteLLM moves vLLM's non-standard choice fields here.
+            token_ids = (getattr(choice, "provider_specific_fields", None) or {}).get("token_ids")
+        if token_ids is not None:
+            output_counts.append(len(token_ids))
+        elif len(response.choices) == 1:
+            output_counts.append(getattr(usage, "completion_tokens", None))
+        else:
+            output_counts.append(None)
+    return [input_count] * len(response.choices), output_counts
+
+
 def merge_model_responses(responses: List[ModelResponse]) -> ModelResponse:
     """
     複数の ModelResponse を統合し、choices を連結した新しい ModelResponse を返す。
@@ -80,6 +113,12 @@ def merge_model_responses(responses: List[ModelResponse]) -> ModelResponse:
         return None
     
     merged_response = deepcopy(responses[0])
+    input_counts, output_counts = [], []
+    for resp in responses:
+        inputs, outputs = _get_token_counts(resp)
+        input_counts.extend(inputs)
+        output_counts.extend(outputs)
+    merged_response._lighteval_token_counts = (input_counts, output_counts)
         
     for resp in responses[1:]:
         merged_response.choices.extend(resp.choices)
@@ -281,6 +320,8 @@ class LiteLLMClient(LightevalModel):
                     #     logger.warning(f"Model {self.model} does not support reasoning. Setting reasoning_effort may raise an error.")
                     
                 # chat template kwargs に対応
+                if self.provider == "hosted_vllm":
+                    kwargs.setdefault("extra_body", {})["return_token_ids"] = True
                 if getattr(self.generation_parameters, "chat_template_kwargs", None) is not None:
                     if "extra_body" not in kwargs:
                         kwargs["extra_body"] = {}
@@ -319,7 +360,7 @@ class LiteLLMClient(LightevalModel):
                     )
                     if error_string in e.__dict__["message"]:
                         logger.warning(f"{error_string}. Returning empty response.")
-                        return ModelResponse()
+                        return _empty_model_response()
             except Exception as e:
                 wait_time = min(64, self.API_RETRY_SLEEP * (2**attempt))  # Exponential backoff with max 64s
                 logger.warning(
@@ -328,7 +369,7 @@ class LiteLLMClient(LightevalModel):
                 time.sleep(wait_time)
 
         logger.error(f"API call failed after {self.API_MAX_RETRY} attempts, returning empty response.")
-        return ModelResponse()
+        return _empty_model_response()
 
     def __call_api_parallel(
         self,
@@ -406,11 +447,15 @@ class LiteLLMClient(LightevalModel):
 
             for response in responses:
                 result: list[str] = [choice.message.content for choice in response.choices]
+                input_counts, output_counts = _get_token_counts(response)
                 # In empty responses, the model should return an empty string instead of None
                 result = ["" if text is None else text for text in result]
                 
                 cur_response = GenerativeResponse(                    
                     result=result,
+                    finish_reason=[getattr(choice, "finish_reason", None) for choice in response.choices],
+                    input_token_count=input_counts,
+                    output_token_count=output_counts,
                     logits=None,
                     generated_tokens=[],
                     input_tokens=[],
@@ -473,6 +518,8 @@ class LiteLLMClient(LightevalModel):
             for idx in tqdm(range(len(contexts))):
                 request = dataset[idx]  # the request of contexts[idx] (`requests` is in the original, unsorted order)
                 turn_results = []  # turn_results[turn][sample]
+                turn_finish_reasons = []  # turn_finish_reasons[turn][sample]
+                turn_input_counts, turn_output_counts = [], []
                 multi_turn_context_all = contexts[idx]
                 for turn in range(len(multi_turn_context_all)):
                     preset_temperature = request.temperature
@@ -486,6 +533,8 @@ class LiteLLMClient(LightevalModel):
                     if turn == 0:
                         response = self.__call_api(multi_turn_context_all[0], return_logits, max_new_tokens, num_distinct, stop_sequence)
                         texts = [choice.message.content for choice in response.choices]
+                        finish_reasons = [getattr(choice, "finish_reason", None) for choice in response.choices]
+                        input_counts, output_counts = _get_token_counts(response)
                     else:
                         # 2ターン目以降は，各サンプルが自分の会話を続ける
                         # 前ターンまでのassistant responsesをモデルの応答で埋めてから次のターンの応答を生成させる
@@ -496,9 +545,19 @@ class LiteLLMClient(LightevalModel):
                         # このターンの temperature は全サンプルで共通なので，サンプルを並列に呼べる
                         responses = self.__call_api_parallel(contexts_per_sample, return_logits, max_new_tokens, 1, stop_sequence)
                         texts = [response.choices[0].message.content for response in responses]
+                        finish_reasons = [getattr(response.choices[0], "finish_reason", None) for response in responses]
+                        counts = [_get_token_counts(response) for response in responses]
+                        input_counts = [inputs[0] for inputs, _ in counts]
+                        output_counts = [outputs[0] for _, outputs in counts]
                     # 回答が None のときや，API が失敗して回答が足りないときは空文字にする
                     texts = ["" if text is None else text for text in texts] + [""] * (num_distinct - len(texts))
+                    finish_reasons += [None] * (num_distinct - len(finish_reasons))
+                    input_counts += [None] * (num_distinct - len(input_counts))
+                    output_counts += [None] * (num_distinct - len(output_counts))
                     tmp_results = texts * num_samples if greedy else texts
+                    turn_finish_reasons.append(finish_reasons * num_samples if greedy else finish_reasons)
+                    turn_input_counts.append(input_counts * num_samples if greedy else input_counts)
+                    turn_output_counts.append(output_counts * num_samples if greedy else output_counts)
 
                     self.generation_parameters.temperature = original_temperature
                     # max_gen_text_lengthで文字列をleft truncate（vllm_model.pyと同様の処理）
@@ -512,6 +571,9 @@ class LiteLLMClient(LightevalModel):
                 results.append(
                     GenerativeMultiturnResponse(
                         result=turn_results,
+                        finish_reason=turn_finish_reasons,
+                        input_token_count=turn_input_counts,
+                        output_token_count=turn_output_counts,
                         input_tokens=[],
                         generated_tokens=[],
                         truncated_tokens_count=0,

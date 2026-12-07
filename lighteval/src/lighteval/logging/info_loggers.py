@@ -34,7 +34,7 @@ import xxhash
 from lighteval.metrics import MetricCategory
 from lighteval.metrics.stderr import get_stderr_function
 from lighteval.models.abstract_model import ModelInfo
-from lighteval.models.model_output import ModelResponse
+from lighteval.models.model_output import GenerativeMultiturnResponse, GenerativeResponse, ModelResponse
 from lighteval.tasks.lighteval_task import LightevalTask, LightevalTaskConfig
 from lighteval.tasks.requests import Doc
 from lighteval.utils.imports import is_nanotron_available
@@ -190,6 +190,11 @@ class DetailsLogger:
                 2) this context still allows the model to predict up to the requested max numbers of tokens within its remaining context size.
             num_asked_few_shots (int): Initially asked number of few-shot samples.
             predictions (list): List of the actual model predictions
+            finish_reason (list): Termination reasons aligned with predictions (and samples within each turn).
+                Unavailable reasons are None; non-generative tasks use an empty list.
+            input_token_count (list): Actual input token counts aligned with predictions, including chat formatting.
+            output_token_count (list): Generated token counts aligned with predictions, including reasoning.
+                Unavailable counts are None; non-generative tasks use empty lists.
             input_tokens (list): List of the input tokens given to the model
             cont_tokens (list): List of the continuation tokens predicted by the model
             truncated (list): Size of the truncations (if it was needed to fit the prompt in the model context length)
@@ -208,6 +213,9 @@ class DetailsLogger:
         num_effective_few_shots: int = 0
         num_asked_few_shots: int = 0
         predictions: list = field(default_factory=list)
+        finish_reason: list = field(default_factory=list)
+        input_token_count: list = field(default_factory=list)
+        output_token_count: list = field(default_factory=list)
         prediction_logits: list = field(default_factory=list)
         input_tokens: list = field(default_factory=list)
         cont_tokens: list = field(default_factory=list)
@@ -353,6 +361,16 @@ class DetailsLogger:
             predictions = [x for resp in predictions for x in resp]
 
         detail.predictions = predictions
+        for output in outputs:
+            if isinstance(output, (GenerativeResponse, GenerativeMultiturnResponse)):
+                for name in ("finish_reason", "input_token_count", "output_token_count"):
+                    values = getattr(output, name)
+                    if values is None:
+                        if isinstance(output, GenerativeMultiturnResponse):
+                            values = [[None] * len(turn) for turn in output.result]
+                        else:
+                            values = [None] * len(as_list(output.result))
+                    getattr(detail, name).extend(values)
         detail.input_tokens = [o.input_tokens for o in outputs]
         detail.cont_tokens = [o.generated_tokens for o in outputs]
         detail.truncated = [o.truncated_tokens_count for o in outputs]
