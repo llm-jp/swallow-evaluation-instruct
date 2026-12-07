@@ -300,26 +300,25 @@ lighteval endpoint litellm \
 評価した結果のスコアは標準出力に表示されるほかに，評価設定および結果が `--output-dir` で指定したディレクトリ配下にモデル名とともにJSON形式で保存されます（例：`./lighteval/outputs/results/openai/o3-2025-04-16/results_{タイムスタンプ}.json`）．
 またlighteval実行時引数 `--save-details` を付けた場合は，各設問に対するプロンプトやモデルの応答文などの詳細がParquet形式で保存されます（[Tips](./TIPS.md)参照）．
 
-With `--save-details`, the LiteLLM and direct vLLM backends also save a `finish_reason`
-column in the details Parquet files. It follows the same order and shape as `predictions`:
-`[sample]` for single-turn tasks and `[turn][sample]` for multi-turn tasks. For example,
-`["stop", "length"]` records a normal stop followed by an output-length limit.
-Values are preserved from the backend; unavailable reasons, including synthesized empty
-responses after API failures, are `null`. Other backends that do not provide this metadata
-also use `null`; non-generative tasks use an empty list. Scoring is independent of this
-metadata. Earlier result files do not contain it, and missing reasons are not inferred
-from response text or length.
+LiteLLM バックエンドまたは vLLM を直接起動する方式では，`--save-details` を指定すると，
+詳細結果の Parquet ファイルに応答の終了理由を表す `finish_reason` 列も保存されます．
+`predictions` と同じ順序・構造で，単一ターンのタスクでは `[sample]`，複数ターンのタスクでは
+`[turn][sample]` の形式になります．例えば `["stop", "length"]` は，1つ目の回答が通常停止し，
+2つ目の回答が出力長上限に達して終了したことを表します．
+バックエンドが返した終了理由をそのまま保存し，取得できない場合や，API 呼び出しの失敗時に補う空応答では
+`null` を保存します．この情報を提供しない他のバックエンドでも `null` を保存し，生成を伴わないタスクでは
+空配列を保存します．終了理由は採点とは独立した情報です．以前の結果ファイルにはこの情報がなく，
+応答文やその長さから終了理由を推定することはありません．
 
-The same files also contain `input_token_count` and `output_token_count`, aligned with
-`predictions` in the same way. Input counts describe the actual model input, including
-chat formatting and, for later turns, conversation history. Output counts cover the full
-generation, including reasoning and tokens omitted from the displayed/scored answer.
-Direct vLLM counts the engine's token IDs. Hosted vLLM requests `return_token_ids=true`
-and counts the returned IDs; other APIs use backend-reported usage when it can be
-attributed to an individual answer. Aggregate output usage for multiple choices is
-never divided across samples: unavailable individual counts and API failures are `null`,
-not zero. Token IDs returned by hosted vLLM are used for counting, not added to the
-saved token-ID columns. No local retokenization or extra generation requests are used.
+同じファイルには，`predictions` と同じ順序・構造で `input_token_count` と `output_token_count` も保存されます．
+入力トークン数は，チャットテンプレートを含む実際のモデル入力から数え，2ターン目以降では会話履歴も含めます．
+出力トークン数は，推論部分や表示・採点対象の回答から除かれたトークンも含め，生成全体から数えます．
+vLLM を直接起動する方式では推論エンジンのトークン ID から数え，vLLM をホスティングする方式では
+`return_token_ids=true` を指定し，返されたトークン ID から数えます．他の API では，回答ごとの値を特定できる場合に
+API が返した usage を使用します．複数回答の合計出力トークン数を回答数で割り振ることはなく，個別の値を取得できない場合や
+API 呼び出しが失敗した場合は，0 ではなく `null` を保存します．ホスティングした vLLM が返すトークン ID は
+トークン数を数えるために使用し，`input_tokens`・`cont_tokens` 列への保存は行いません．
+ローカルでの再トークン化や，追加の生成リクエストも行いません．
 
 ## 詳細な設定
 
