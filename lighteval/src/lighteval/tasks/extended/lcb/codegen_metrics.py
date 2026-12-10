@@ -40,6 +40,7 @@ import signal
 import sys
 import time
 import zlib
+from collections import OrderedDict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from decimal import Decimal
 from enum import Enum
@@ -694,6 +695,14 @@ def evaluate_generations(
     return results
 
 
+# Test results per (problem, generations, timeout). Pass@k metrics for different k
+# (e.g. pass@1 and pass@10) are separate metrics that each score the same generations;
+# running the tests once and reusing the results halves the scoring time, and keeps the
+# metrics consistent with each other when a test is close to its timeout.
+_RESULTS_CACHE: OrderedDict = OrderedDict()
+_RESULTS_CACHE_SIZE = 10_000
+
+
 def codegen_metrics(
     samples,
     generations,
@@ -701,12 +710,26 @@ def codegen_metrics(
     num_process_evaluate=16,
     timeout=6,
 ):
-    results = evaluate_generations(
-        samples,
-        generations,
-        num_process_evaluate=num_process_evaluate,
-        timeout=timeout,
-    )
+    keys = [
+        (json.dumps(sample, sort_keys=True), tuple(problem_generations), timeout)
+        for sample, problem_generations in zip(samples, generations)
+    ]
+    missing = [index for index, key in enumerate(keys) if key not in _RESULTS_CACHE]
+    if missing:
+        evaluated = evaluate_generations(
+            [samples[index] for index in missing],
+            [generations[index] for index in missing],
+            num_process_evaluate=num_process_evaluate,
+            timeout=timeout,
+        )
+        for position, index in enumerate(missing):
+            _RESULTS_CACHE[keys[index]] = evaluated[position]
+            if len(_RESULTS_CACHE) > _RESULTS_CACHE_SIZE:
+                _RESULTS_CACHE.popitem(last=False)
+    results = {}
+    for index, key in enumerate(keys):
+        _RESULTS_CACHE.move_to_end(key)
+        results[index] = json.loads(json.dumps(_RESULTS_CACHE[key]))  # callers get their own copy
     metrics = compute_metrics_from_results(results, k_list=k_list)
 
     return metrics, results

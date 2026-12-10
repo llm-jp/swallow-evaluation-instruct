@@ -21,6 +21,7 @@
 # SOFTWARE.
 
 import logging
+from collections import OrderedDict
 from typing import Callable, Literal, Sequence
 
 import numpy as np
@@ -231,6 +232,30 @@ def multilingual_extractive_match_metric(
 
     """
 
+    # Extraction results, shared by every call of this metric. Pass@k / Maj@k / Avg@k
+    # (sample_metric_utils) call sample_level_fn many times with the same texts, once per
+    # k and metric type; extracting once per text keeps scoring linear in the number of
+    # generations. Extraction can take minutes on degenerate (e.g. looping) outputs.
+    extraction_cache: OrderedDict = OrderedDict()
+    extraction_cache_size = 100_000
+    has_indices_target = any(
+        isinstance(target, IndicesExtractionConfig)
+        for target in (*gold_extraction_target, *pred_extraction_target)
+    )
+
+    def cached_extract(kind: str, text: str, formatted_doc: Doc, regexes) -> list:
+        # The regexes depend on the doc only through the number of choices (indices targets).
+        key = (kind, text, len(formatted_doc.choices) if has_indices_target else None)
+        if key in extraction_cache:
+            extraction_cache.move_to_end(key)
+        else:
+            extraction_cache[key] = extract_target_from_pred(
+                text, regexes, fallback_mode, extraction_mode, timeout_seconds
+            )
+            if len(extraction_cache) > extraction_cache_size:
+                extraction_cache.popitem(last=False)
+        return list(extraction_cache[key])  # callers get their own list
+
     # safe_str applies a timeout to each conversion, so this must not be wrapped by @timeout
     def add_to_specifics(
         formatted_doc: Doc, extracted_predictions: list[list[str]], extracted_golds: list[list[str]]
@@ -253,13 +278,9 @@ def multilingual_extractive_match_metric(
         pred_extraction_regexes = get_extraction_regexes(formatted_doc, pred_extraction_target, language)
 
         extracted_predictions = [
-            extract_target_from_pred(pred, pred_extraction_regexes, fallback_mode, extraction_mode, timeout_seconds)
-            for pred in predictions
+            cached_extract("pred", pred, formatted_doc, pred_extraction_regexes) for pred in predictions
         ]
-        extracted_golds = [
-            extract_target_from_pred(gold, gold_extraction_regexes, fallback_mode, extraction_mode, timeout_seconds)
-            for gold in golds
-        ]
+        extracted_golds = [cached_extract("gold", gold, formatted_doc, gold_extraction_regexes) for gold in golds]
 
         # Assert on empty gold and warn on empty pred
         if any(len(g) == 0 for g in extracted_golds):
